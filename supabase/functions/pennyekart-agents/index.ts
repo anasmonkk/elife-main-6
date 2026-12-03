@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
+import { mayListSamrambhakaUsers } from "./authorization.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -357,6 +358,72 @@ serve(async (req) => {
         if (error) throw error;
         return jsonResp({ success: true });
       }
+    }
+
+    // Samrambhaka account listing (Super Admin only)
+    if (req.method === "POST" && action === "list_samrambhaka_users") {
+      const respond = (payload: unknown, status = 200) => new Response(JSON.stringify(payload), {
+        status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+
+      if (!mayListSamrambhakaUsers(isSuperAdmin)) {
+        return respond({ error: "Only Super Admin can list Samrambhaka users" }, 403);
+      }
+
+      const users: Record<string, unknown>[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const { data: authRows, error: authError } = await supabase
+          .from("agent_auth")
+          .select("agent_id, created_at, last_login_at")
+          .order("created_at", { ascending: false })
+          .range(offset, offset + 499);
+        if (authError) throw authError;
+        if (!authRows?.length) break;
+
+        const agentIds = authRows.map((row) => row.agent_id);
+        const [{ data: agents, error: agentsError }, { data: projects, error: projectsError }] = await Promise.all([
+          supabase
+            .from("pennyekart_agents")
+            .select("id, name, mobile, role, ward, is_active, panchayaths(name, district)")
+            .in("id", agentIds),
+          supabase
+            .from("agent_projects")
+            .select("agent_id")
+            .in("agent_id", agentIds),
+        ]);
+        if (agentsError) throw agentsError;
+        if (projectsError) throw projectsError;
+
+        const agentsById = new Map((agents || []).map((agent) => [agent.id, agent]));
+        const projectCounts = new Map<string, number>();
+        for (const project of projects || []) {
+          projectCounts.set(project.agent_id, (projectCounts.get(project.agent_id) || 0) + 1);
+        }
+
+        for (const authRow of authRows) {
+          const agent = agentsById.get(authRow.agent_id);
+          if (!agent) continue;
+          const panchayath = Array.isArray(agent.panchayaths) ? agent.panchayaths[0] : agent.panchayaths;
+          users.push({
+            agent_id: agent.id,
+            name: agent.name,
+            mobile: agent.mobile,
+            role: agent.role,
+            ward: agent.ward,
+            is_active: agent.is_active,
+            panchayath_name: panchayath?.name || null,
+            district: panchayath?.district || null,
+            account_created_at: authRow.created_at,
+            last_login_at: authRow.last_login_at,
+            project_count: projectCounts.get(agent.id) || 0,
+          });
+        }
+
+        if (authRows.length < 500) break;
+      }
+
+      return respond({ users });
     }
 
     // GET - List agents
